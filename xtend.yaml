@@ -1,0 +1,2241 @@
+# Intergas Xtend monitor - AtomS3R + W5500 PoE
+# WiFi: 5 short windows (12s each), then 1/2/3/4/5 minute backoff.
+# Button: short=next page; hold 1.5s=manual retry with progress bar.
+# Xtend sensors: local HTTP API, 30s polling, 60s invalidation.
+# Energy prices: native API, authenticated read/compare/write, opt-in.
+# Only P140/P142/P144 and opt-in P100 (1 or 3) can be written.
+# Watchdog: 1h without valid HA data or 24h without a changed electricity price.
+# Tail485 is deliberately NOT connected/configured yet.
+# Auto-dim: 100% on boot/button press, 33% after 30 seconds idle.
+# Bot: optional one-shot WiFi auto-recovery after 5 failures; guarded and
+#      re-armed only after 2 minutes of stable Xtend WiFi + fresh API data.
+#      30-minute in-memory anti-repeat interval and persistent outage latch.
+
+# Economic diagnostics: manual one-field GET only; raw snapshots, no relay outputs.
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/m5stack/esphome-yaml
+      ref: main
+      path: components
+    components: [lp5562]
+    refresh: 1d
+
+esphome:
+  name: intergas-xtend-monitor
+  friendly_name: Intergas Xtend Monitor
+  on_boot:
+    priority: -100
+    then:
+      - script.execute: display_auto_dim
+      - lambda: |-
+          id(xtend_bot_status).publish_state("Gereed");
+          id(xtend_tariff_last_result).publish_state("Nog geen tariefcontrole");
+          id(xtend_tariff_watch_tick_ms) = millis();
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+
+api:
+  encryption:
+    key: "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+  reboot_timeout: 0s
+  actions:
+    - action: set_energy_prices
+      variables:
+        electricity_cents: int
+        gas_cents: int
+        valid_for_s: int
+        source_now_s: int
+        electricity_changed_at: int
+      then:
+        - lambda: |-
+            if (electricity_cents < 1 || electricity_cents > 9999 ||
+                gas_cents < 1 || gas_cents > 9999 ||
+                valid_for_s < 1 || valid_for_s > 900 ||
+                source_now_s < 1700000000 || electricity_changed_at < 1700000000 ||
+                electricity_changed_at > source_now_s) {
+              id(xtend_tariff_input_valid) = false;
+              id(xtend_tariff_manual_pending) = false;
+              id(xtend_tariff_prewrite) = false;
+              id(xtend_tariff_input_e) = -1;
+              id(xtend_tariff_input_g) = -1;
+              return;
+            }
+            const bool changed = !id(xtend_tariff_input_valid) ||
+                id(xtend_tariff_input_e) != electricity_cents ||
+                id(xtend_tariff_input_g) != gas_cents;
+            const uint32_t now = millis();
+            // One packed record in ESP preferences, written only on a distinct price
+            // (or earlier source timestamp). No writes to the Xtend for this record.
+            const uint64_t record = id(xtend_tariff_watch_record);
+            const int old_price = static_cast<int>(record & 0xFFFFFFFFULL);
+            const int old_since = static_cast<int>(record >> 32);
+            int since = electricity_changed_at;
+            const bool same_price = record != 0 && old_price == electricity_cents;
+            if (same_price && old_since >= 1700000000 && old_since <= source_now_s && old_since < since)
+              since = old_since;
+            uint32_t age_s = static_cast<uint32_t>(source_now_s - since);
+            if (age_s > 86400U) age_s = 86400U;
+            uint32_t age_ms = age_s * 1000U;
+            if (same_price && id(xtend_tariff_watch_seen)) {
+              const uint32_t elapsed = now - id(xtend_tariff_watch_tick_ms);
+              const uint32_t old_age = id(xtend_tariff_watch_no_change_ms);
+              const uint32_t local_age = old_age + std::min<uint32_t>(elapsed, 86400000U - old_age);
+              if (local_age > age_ms) age_ms = local_age;
+            }
+            id(xtend_tariff_watch_record) = (static_cast<uint64_t>(since) << 32) |
+                static_cast<uint32_t>(electricity_cents);
+            id(xtend_tariff_watch_seen) = true;
+            id(xtend_tariff_watch_no_change_ms) = age_ms;
+            id(xtend_tariff_watch_no_data_ms) = 0;
+            id(xtend_tariff_watch_tick_ms) = now;
+            id(xtend_tariff_input_e) = electricity_cents;
+            id(xtend_tariff_input_g) = gas_cents;
+            id(xtend_tariff_input_ms) = now;
+            id(xtend_tariff_input_ttl_ms) = static_cast<uint32_t>(valid_for_s) * 1000U;
+            id(xtend_tariff_input_valid) = true;
+            if (changed) {
+              id(xtend_tariff_prewrite) = false;
+              ESP_LOGI("xtend_tariff", "ANWB tarieven: stroom %d ct, gas %d ct", static_cast<int>(electricity_cents), static_cast<int>(gas_cents));
+            }
+
+ota:
+  - platform: esphome
+
+network:
+  priority:
+    - ethernet
+    - wifi
+
+# SwitchBot Bot - BLE scan + battery level from advertisement data.
+# Battery data is only available when Bot broadcasts the supported format.
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
+  on_ble_advertise:
+    - mac_address:
+        - "XX:XX:XX:XX:XX:XX"
+      then:
+        - lambda: |-
+            const uint32_t now = millis();
+            static uint32_t last_scan_log = 0;
+            static uint32_t last_battery_log = 0;
+            bool battery_found = false;
+
+            // Manual ble_client.connect skips discovery and defaults to PUBLIC.
+            // Learn the actual BLE address type from this device's advertisement.
+            // SwitchBot Bot often advertises as RANDOM (static random MAC).
+            id(xtend_bot).set_remote_addr_type(x.get_address_type());
+            id(xtend_bot_address_known) = true;
+            static bool address_type_logged = false;
+            if (!address_type_logged) {
+              ESP_LOGI("switchbot", "BLE adresstype SwitchBot: %s", x.address_type_str());
+              address_type_logged = true;
+            }
+
+            // SwitchBot Bot broadcasts type 'H' (0x48), with battery in byte 2.
+            // Bit 7 of the battery byte is a sync flag, not part of the percent.
+            for (const auto &entry : x.get_service_datas()) {
+              if (entry.data.size() < 3) continue;
+              if ((entry.data[0] & 0x7F) != 0x48) continue;
+              const uint8_t pct = entry.data[2] & 0x7F;
+              if (pct > 100) continue;
+              battery_found = true;
+              id(xtend_bot_battery).publish_state(static_cast<float>(pct));
+              if (last_battery_log == 0 ||
+                  static_cast<uint32_t>(now - last_battery_log) >= 60000U) {
+                ESP_LOGI("switchbot", "Bot batterij: %u%%", static_cast<unsigned>(pct));
+                last_battery_log = now;
+              }
+            }
+            if (last_scan_log == 0 ||
+                static_cast<uint32_t>(now - last_scan_log) >= 30000U) {
+              char mac[MAC_ADDRESS_PRETTY_BUFFER_SIZE];
+              ESP_LOGI("switchbot", "Bot advertentie: %s RSSI %d; servicedata=%u; batterij=%s",
+                       x.address_str_to(mac), x.get_rssi(),
+                       static_cast<unsigned>(x.get_service_datas().size()),
+                       battery_found ? "gevonden" : "nog niet beschikbaar");
+              last_scan_log = now;
+            }
+
+ble_client:
+  - id: xtend_bot
+    mac_address: "XX:XX:XX:XX:XX:XX"
+    auto_connect: false
+    # on_connect fires after discovery: the proven v4 GATT write path.
+    on_connect:
+      then:
+        - logger.log: "SwitchBot GATT verbonden; druk voorbereiden"
+        - delay: 300ms
+        - if:
+            condition:
+              lambda: |-
+                return id(xtend_bot_press_pending) &&
+                       (!id(xtend_bot_press_auto) ||
+                         (!id(xtend_wifi).is_connected() &&
+                          id(xtend_bot_auto_enabled).state));
+            then:
+              - ble_client.ble_write:
+                  id: xtend_bot
+                  service_uuid: "cba20d00-224d-11e6-9fb8-0002a5d5c51b"
+                  characteristic_uuid: "cba20002-224d-11e6-9fb8-0002a5d5c51b"
+                  value: [0x57, 0x01, 0x00]
+              # A completed best-effort BLE write is NOT proof of mechanical press.
+              - lambda: |-
+                  id(xtend_bot_command_dispatched) = true;
+                  id(xtend_bot_command_count)++;
+                  if (id(xtend_bot_press_auto)) {
+                    id(xtend_bot_auto_command_count)++;
+                    id(xtend_bot_last_action_kind) = 2;
+                    id(xtend_bot_status).publish_state("Auto: commando verzonden");
+                    ESP_LOGI("switchbot", "AUTO: press 57 01 00 verzonden");
+                  } else {
+                    id(xtend_bot_last_action_kind) = 1;
+                    id(xtend_bot_status).publish_state("Handmatig: commando verzonden");
+                    ESP_LOGI("switchbot", "HANDMATIG: press 57 01 00 verzonden");
+                  }
+              - delay: 800ms
+              - ble_client.disconnect: xtend_bot
+            else:
+              - logger.log: "SwitchBot: druk overgeslagen (geen opdracht of WiFi al actief)"
+              - ble_client.disconnect: xtend_bot
+    on_disconnect:
+      then:
+        - lambda: |-
+            ESP_LOGI("switchbot", "SwitchBot BLE verbroken");
+            const bool was_pending = id(xtend_bot_press_pending);
+            const bool was_auto = id(xtend_bot_press_auto);
+            const bool dispatched = id(xtend_bot_command_dispatched);
+            id(xtend_bot_press_pending) = false;
+            id(xtend_bot_press_auto) = false;
+            id(xtend_bot_command_dispatched) = false;
+            if (was_pending && was_auto) {
+              if (!dispatched) {
+                id(xtend_bot_status).publish_state("Auto: BLE mislukt");
+                ESP_LOGW("switchbot", "Geen BLE drukcommando verstuurd");
+              }
+              id(xtend_bot_auto_resume).execute();
+            }
+
+# Manual button always remains available; it does not arm the auto function.
+button:
+  - platform: template
+    name: "Xtend SwitchBot indrukken"
+    id: xtend_bot_press
+    icon: mdi:gesture-tap-button
+    on_press:
+      - if:
+          condition:
+            lambda: 'return !id(xtend_bot_press_pending) && id(xtend_bot_address_known) && id(wifi_phase) != 5;'
+          then:
+            - lambda: |-
+                id(xtend_bot_press_pending) = true;
+                id(xtend_bot_press_auto) = false;
+                id(xtend_bot_command_dispatched) = false;
+                id(xtend_bot_status).publish_state("Handmatig: BLE verbinden");
+                ESP_LOGI("switchbot", "Handmatige BLE-test gestart (adresstype=%u)",
+                         static_cast<unsigned>(id(xtend_bot).get_remote_addr_type()));
+            - script.execute: xtend_bot_press_guard
+            # Keep v4's working direct connect() and learned RANDOM address type.
+            - lambda: |-
+                id(xtend_bot).connect();
+          else:
+            - lambda: |-
+                if (!id(xtend_bot_address_known)) {
+                  ESP_LOGW("switchbot", "Nog geen BLE advertentie van Bot ontvangen; wacht op scan");
+                } else {
+                  ESP_LOGW("switchbot", "SwitchBot druktest loopt al of auto-herstel actief");
+                }
+
+  - platform: template
+    name: "Xtend economisch diagnoseveld uitlezen"
+    id: xtend_econ_probe_button
+    icon: mdi:clipboard-search-outline
+    entity_category: diagnostic
+    on_press:
+      - script.execute: xtend_econ_probe
+
+  - platform: template
+    name: "Xtend tarieven uitlezen"
+    id: xtend_tariff_read_button
+    icon: mdi:clipboard-search-outline
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(xtend_tariff_read_pending) = true;
+          id(xtend_tariff_prewrite) = false;
+          id(xtend_tariff_last_result).publish_state("Tariefcontrole aangevraagd");
+  - platform: template
+    name: "Xtend tarieven eenmalig toepassen"
+    id: xtend_tariff_apply_button
+    icon: mdi:sync
+    entity_category: config
+    on_press:
+      - lambda: |-
+          const uint32_t now = millis();
+          const bool fresh = id(xtend_tariff_input_valid) &&
+              static_cast<uint32_t>(now - id(xtend_tariff_input_ms)) < id(xtend_tariff_input_ttl_ms);
+          const bool backing_off = id(xtend_tariff_retry_ms) > 0 &&
+              static_cast<uint32_t>(now - id(xtend_tariff_fail_ms)) < id(xtend_tariff_retry_ms);
+          const bool cooldown = id(xtend_tariff_has_post) &&
+              static_cast<uint32_t>(now - id(xtend_tariff_post_ms)) < 60000U;
+          if (!fresh || !id(xtend_wifi).is_connected() || backing_off || cooldown || id(xtend_tariff_stage) != 0) {
+            id(xtend_tariff_last_result).publish_state("Eenmalig geweigerd: data, verbinding of wachttijd");
+            return;
+          }
+          // A one-shot is valid for two minutes only. A failure cancels it.
+          id(xtend_tariff_manual_pending) = true;
+          id(xtend_tariff_manual_ms) = now;
+          id(xtend_tariff_read_pending) = true;
+          id(xtend_tariff_prewrite) = false;
+          id(xtend_tariff_last_result).publish_state("Eenmalig toepassen aangevraagd");
+
+select:
+  - platform: template
+    name: "Xtend economisch diagnoseveld"
+    id: xtend_econ_field_select
+    icon: mdi:format-list-bulleted
+    entity_category: config
+    optimistic: true
+    restore_value: false
+    initial_option: "f9c9"
+    options:
+      - "f9c9"
+      - "f934"
+      - "f938"
+      - "f969"
+      - "f9f2"
+      - "f94e"
+
+# Stays on the ESP32: no Home Assistant involvement in the recovery logic.
+# Defaults OFF on the first boot; restores the operator's last selection later.
+switch:
+  - platform: template
+    name: "Xtend automatisch WiFi herstellen"
+    id: xtend_bot_auto_enabled
+    icon: mdi:robot
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+  - platform: template
+    name: "Xtend automatische tariefsynchronisatie"
+    id: xtend_tariff_auto
+    icon: mdi:cash-sync
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: |-
+          id(xtend_tariff_read_pending) = true;
+          id(xtend_tariff_prewrite) = false;
+    on_turn_off:
+      - lambda: |-
+          id(xtend_tariff_manual_pending) = false;
+
+  # Explicit separate opt-in: manage only P100=1/3, and only while auto sync is ON.
+  - platform: template
+    name: "Xtend automatische economische modus"
+    id: xtend_tariff_mode_auto
+    icon: mdi:shield-refresh
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: |-
+          id(xtend_tariff_read_pending) = true;
+          id(xtend_tariff_prewrite) = false;
+    on_turn_off:
+      - lambda: |-
+          id(xtend_tariff_mode_target) = -1;
+          id(xtend_tariff_prewrite) = false;
+
+ethernet:
+  id: eth
+  type: W5500
+  interface: spi2
+  clk_pin: GPIO5
+  mosi_pin: GPIO8
+  miso_pin: GPIO7
+  cs_pin: GPIO6
+  clock_speed: 20MHz
+
+wifi:
+  id: xtend_wifi
+  ssid: "Xtend-XXXXXXXXXX"
+  password: !secret xtend_wifi_password
+  enable_on_boot: false
+  fast_connect: true
+  power_save_mode: none
+  reboot_timeout: 0s
+
+# The Xtend local HTTP API is only polled when the Xtend WiFi is connected.
+# Statistics remain read-only; only the separate tariff worker can write prices.
+http_request:
+  timeout: 4s
+  follow_redirects: false
+
+json:
+
+# Separate SPI host for the AtomS3R display.
+spi:
+  id: lcd_spi
+  interface: spi3
+  clk_pin: GPIO15
+  mosi_pin: GPIO21
+
+# AtomS3R backlight controller.
+i2c:
+  id: internal_i2c
+  sda:
+    number: GPIO45
+    ignore_strapping_warning: true
+  scl:
+    number: GPIO0
+    ignore_strapping_warning: true
+  scan: true
+
+lp5562:
+  id: led_driver
+  i2c_id: internal_i2c
+  use_internal_clk: true
+  white_current: 17.5
+
+output:
+  - platform: lp5562
+    id: lcd_light_output
+    lp5562_id: led_driver
+    channel: white
+
+light:
+  - platform: monochromatic
+    name: "Display verlichting"
+    id: lcd_backlight
+    output: lcd_light_output
+    restore_mode: ALWAYS_ON
+    default_transition_length: 0s
+
+# 0 = initial, 1 = connecting, 2 = cooling down,
+# 3 = online, 4 = restarting the WiFi radio, 5 = SwitchBot recovery.
+globals:
+  # Tariff session, input and confirmed values are RAM-only.
+  # Only the rounded electricity price and its first observed epoch are persisted.
+  - id: xtend_tariff_watch_record
+    type: uint64_t
+    restore_value: yes
+    initial_value: '0'
+  - id: xtend_tariff_watch_seen
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_watch_tick_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_watch_no_data_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_watch_no_change_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_mode_target
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_sent_mode
+    type: int
+    restore_value: no
+    initial_value: '-1'
+
+  - id: xtend_http_busy
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_cookie
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: xtend_tariff_error
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: xtend_tariff_stage
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_wifi_epoch
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_request_epoch
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_input_valid
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_input_e
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_input_g
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_input_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_input_ttl_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_actual_valid
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_actual_high
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_actual_low
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_actual_gas
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_actual_mode
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_has_check
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_checked_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_read_pending
+    type: bool
+    restore_value: no
+    initial_value: 'true'
+  - id: xtend_tariff_prewrite
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_manual_pending
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_manual_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_has_post
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_tariff_post_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_post_attempts
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_post_verified
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_sent_e
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_sent_g
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: xtend_tariff_body
+    type: std::string
+    restore_value: no
+    initial_value: '""'
+  - id: xtend_tariff_fail_count
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_retry_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_tariff_fail_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  - id: xtend_econ_probe_field
+    type: std::string
+    restore_value: no
+    initial_value: '"f9c9"'
+  # Persistent one-shot latch: do not press again after reboot during same outage.
+  - id: xtend_bot_recovery_used
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: xtend_bot_command_count
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  - id: xtend_bot_auto_command_count
+    type: uint32_t
+    restore_value: yes
+    initial_value: '0'
+  # 0: never, 1: manual, 2: automatic.
+  - id: xtend_bot_last_action_kind
+    type: uint8_t
+    restore_value: yes
+    initial_value: '0'
+  - id: xtend_bot_press_auto
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_bot_command_dispatched
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_bot_last_auto_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_bot_auto_started
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_wifi_stable_since_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_bot_address_known
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_bot_press_pending
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: xtend_last_data_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: xtend_data_stale
+    type: bool
+    restore_value: no
+    initial_value: 'true'
+  - id: current_page
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: wifi_phase
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: wifi_fast_attempts
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: wifi_backoff_minutes
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: wifi_attempt_started_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: wifi_next_retry_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: wifi_wait_length_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: wifi_auto_nav_done
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: press_started_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: hold_fired
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: feedback_until_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: feedback_was_connected
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+script:
+  - id: xtend_tariff_fail
+    mode: single
+    parameters:
+      message: string
+      forget_cookie: bool
+    then:
+      - lambda: |-
+          id(xtend_tariff_error) = message;
+          id(xtend_tariff_last_result).publish_state(message);
+          id(xtend_tariff_actual_valid) = false;
+          id(xtend_tariff_prewrite) = false;
+          id(xtend_tariff_read_pending) = true;
+          id(xtend_tariff_manual_pending) = false;
+          if (forget_cookie) id(xtend_tariff_cookie).clear();
+          if (id(xtend_tariff_fail_count) < 5) id(xtend_tariff_fail_count)++;
+          uint32_t wait_ms = 60000U << (id(xtend_tariff_fail_count) - 1);
+          if (wait_ms > 900000U) wait_ms = 900000U;
+          id(xtend_tariff_fail_ms) = millis();
+          id(xtend_tariff_retry_ms) = wait_ms;
+          ESP_LOGW("xtend_tariff", "%s; volgende poging over %u s", message.c_str(), static_cast<unsigned>(wait_ms / 1000U));
+
+  - id: xtend_tariff_auth
+    mode: single
+    then:
+      - lambda: |-
+          id(xtend_http_busy) = true;
+          id(xtend_tariff_stage) = 1;
+          id(xtend_tariff_request_epoch) = id(xtend_tariff_wifi_epoch);
+      - http_request.post:
+          url: "http://10.20.30.1/api/auth"
+          request_headers:
+            Host: mydevice.intergas.nl
+            Origin: "http://mydevice.intergas.nl"
+            Referer: "http://mydevice.intergas.nl/service"
+            Content-Type: "text/plain;charset=UTF-8"
+            Accept: application/json
+          body: '{"code":"15"}'
+          collect_headers:
+            - Set-Cookie
+          capture_response: true
+          max_response_buffer_size: 1024
+          on_response:
+            then:
+              - lambda: |-
+                  id(xtend_http_busy) = false;
+                  id(xtend_tariff_stage) = 0;
+                  if (!id(xtend_wifi).is_connected() || id(xtend_tariff_request_epoch) != id(xtend_tariff_wifi_epoch)) {
+                    id(xtend_tariff_fail).execute("Auth: WiFi veranderd", true);
+                    return;
+                  }
+                  if (response->status_code != 200) {
+                    id(xtend_tariff_fail).execute("Auth: HTTP " + std::to_string(response->status_code), true);
+                    return;
+                  }
+                  bool ok = json::parse_json(body, [](JsonObject root) -> bool {
+                    const char *role = root["role"].as<const char *>();
+                    const char *token = root["token"].as<const char *>();
+                    return role && std::string(role) == "SERVICE" && token && token[0] != '\0';
+                  });
+                  if (!ok) {
+                    id(xtend_tariff_fail).execute("Auth: geen geldige SERVICE-rol/token", true);
+                    return;
+                  }
+                  std::string cookie = response->get_response_header("Set-Cookie");
+                  const auto end = cookie.find(';');
+                  if (end != std::string::npos) cookie.resize(end);
+                  while (!cookie.empty() && (cookie.back() == ' ' || cookie.back() == '\t')) cookie.pop_back();
+                  if (cookie.compare(0, 5, "auth=") != 0 || cookie.size() <= 5 || cookie.size() > 256 ||
+                      cookie.find_first_of("\r\n\t ") != std::string::npos) {
+                    id(xtend_tariff_fail).execute("Auth: Set-Cookie ontbreekt of ongeldig", true);
+                    return;
+                  }
+                  id(xtend_tariff_cookie) = cookie;
+                  id(xtend_tariff_last_result).publish_state("SERVICE-authenticatie OK");
+                  ESP_LOGI("xtend_tariff", "SERVICE-authenticatie OK");
+          on_error:
+            then:
+              - lambda: |-
+                  id(xtend_http_busy) = false;
+                  id(xtend_tariff_stage) = 0;
+                  id(xtend_tariff_fail).execute("Auth: HTTP mislukt", true);
+
+  - id: xtend_tariff_read
+    mode: single
+    then:
+      - lambda: |-
+          id(xtend_http_busy) = true;
+          id(xtend_tariff_stage) = 2;
+          id(xtend_tariff_request_epoch) = id(xtend_tariff_wifi_epoch);
+      - http_request.get:
+          url: "http://10.20.30.1/api/params/values"
+          request_headers:
+            Host: mydevice.intergas.nl
+            Referer: "http://mydevice.intergas.nl/settings"
+            Accept: application/json
+            Cookie: !lambda 'return id(xtend_tariff_cookie).c_str();'
+          capture_response: true
+          max_response_buffer_size: 8192
+          on_response:
+            then:
+              - lambda: |-
+                  id(xtend_http_busy) = false;
+                  id(xtend_tariff_stage) = 0;
+                  if (!id(xtend_wifi).is_connected() || id(xtend_tariff_request_epoch) != id(xtend_tariff_wifi_epoch)) {
+                    id(xtend_tariff_fail).execute("GET: WiFi veranderd", true);
+                    return;
+                  }
+                  if (response->status_code != 200) {
+                    id(xtend_tariff_fail).execute("GET: HTTP " + std::to_string(response->status_code),
+                        response->status_code == 401 || response->status_code == 403);
+                    return;
+                  }
+                  int high = -1, low = -1, gas = -1, mode = -1;
+                  bool ok = (response->content_length == 0 || body.size() >= response->content_length) &&
+                      json::parse_json(body, [&](JsonObject root) -> bool {
+                        if (!root["params"].is<JsonObject>()) return false;
+                        JsonObject p = root["params"].as<JsonObject>();
+                        if (!p["P140"].is<int>() || !p["P142"].is<int>() ||
+                            !p["P144"].is<int>() || !p["P100"].is<int>()) return false;
+                        high = p["P140"].as<int>(); low = p["P142"].as<int>();
+                        gas = p["P144"].as<int>(); mode = p["P100"].as<int>();
+                        return high >= 0 && high <= 9999 && low >= 0 && low <= 9999 &&
+                               gas >= 0 && gas <= 9999 && mode >= 0 && mode <= 255;
+                      });
+                  if (!ok) {
+                    id(xtend_tariff_fail).execute("GET: onvolledige/ongeldige parameters", true);
+                    return;
+                  }
+                  id(xtend_tariff_actual_high) = high;
+                  id(xtend_tariff_actual_low) = low;
+                  id(xtend_tariff_actual_gas) = gas;
+                  id(xtend_tariff_actual_mode) = mode;
+                  id(xtend_tariff_actual_valid) = true;
+                  id(xtend_tariff_has_check) = true;
+                  id(xtend_tariff_checked_ms) = millis();
+                  id(xtend_tariff_read_pending) = false;
+                  id(xtend_tariff_retry_ms) = 0;
+                  id(xtend_tariff_error).clear();
+                  id(xtend_tariff_prewrite) = true;
+                  const bool same = id(xtend_tariff_input_valid) && high == id(xtend_tariff_input_e) &&
+                      low == id(xtend_tariff_input_e) && gas == id(xtend_tariff_input_g);
+                  const bool mode_auto = id(xtend_tariff_auto).state && id(xtend_tariff_mode_auto).state;
+                  const bool fallback = id(xtend_tariff_watch_no_data_ms) >= 3600000U ||
+                      (id(xtend_tariff_watch_seen) && id(xtend_tariff_watch_no_change_ms) >= 86400000U);
+                  const bool mode_due = mode_auto && ((fallback && mode == 3) ||
+                      (!fallback && same && mode == 1));
+                  if (!mode_due && (same || !(id(xtend_tariff_auto).state || id(xtend_tariff_manual_pending)))) {
+                    id(xtend_tariff_fail_count) = 0;
+                  }
+                  if (same && id(xtend_tariff_manual_pending)) id(xtend_tariff_manual_pending) = false;
+                  char msg[100];
+                  snprintf(msg, sizeof(msg), "GET OK: P140=%d P142=%d P144=%d P100=%d", high, low, gas, mode);
+                  id(xtend_tariff_last_result).publish_state(msg);
+                  ESP_LOGI("xtend_tariff", "%s", msg);
+          on_error:
+            then:
+              - lambda: |-
+                  id(xtend_http_busy) = false;
+                  id(xtend_tariff_stage) = 0;
+                  id(xtend_tariff_fail).execute("GET: HTTP mislukt", false);
+
+  - id: xtend_tariff_write
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const uint32_t now = millis();
+              const bool fresh = id(xtend_tariff_input_valid) &&
+                  static_cast<uint32_t>(now - id(xtend_tariff_input_ms)) < id(xtend_tariff_input_ttl_ms);
+              const bool mode_auto = id(xtend_tariff_auto).state && id(xtend_tariff_mode_auto).state;
+              const bool fallback = id(xtend_tariff_watch_no_data_ms) >= 3600000U ||
+                  (id(xtend_tariff_watch_seen) && id(xtend_tariff_watch_no_change_ms) >= 86400000U);
+              const bool match = fresh && id(xtend_tariff_actual_high) == id(xtend_tariff_input_e) &&
+                  id(xtend_tariff_actual_low) == id(xtend_tariff_input_e) &&
+                  id(xtend_tariff_actual_gas) == id(xtend_tariff_input_g);
+              const bool mode_write = mode_auto &&
+                  ((id(xtend_tariff_mode_target) == 1 && fallback && id(xtend_tariff_actual_mode) == 3) ||
+                   (id(xtend_tariff_mode_target) == 3 && !fallback && match && id(xtend_tariff_actual_mode) == 1));
+              const bool price_write = id(xtend_tariff_mode_target) == -1 && fresh && !match &&
+                  (id(xtend_tariff_manual_pending) || (id(xtend_tariff_auto).state && !(mode_auto && fallback)));
+              return (mode_write || price_write) && id(xtend_wifi).is_connected() && !id(xtend_http_busy) &&
+                  id(xtend_tariff_actual_valid) && id(xtend_tariff_prewrite) &&
+                  static_cast<uint32_t>(now - id(xtend_tariff_checked_ms)) < 60000U &&
+                  !id(xtend_tariff_cookie).empty() && !id(xtend_tariff_has_post);
+          then:
+            - lambda: |-
+                id(xtend_tariff_sent_e) = id(xtend_tariff_input_e);
+                id(xtend_tariff_sent_g) = id(xtend_tariff_input_g);
+                std::string payload = "{\"params\":{";
+                bool first = true;
+                auto append = [&](const char *key, int value) {
+                  if (!first) payload += ",";
+                  first = false;
+                  payload += "\"";
+                  payload += key;
+                  payload += "\":";
+                  payload += std::to_string(value);
+                };
+                id(xtend_tariff_sent_mode) = id(xtend_tariff_mode_target);
+                if (id(xtend_tariff_sent_mode) == 1 || id(xtend_tariff_sent_mode) == 3) {
+                  append("P100", id(xtend_tariff_sent_mode));
+                } else {
+                  if (id(xtend_tariff_actual_high) != id(xtend_tariff_sent_e)) append("P140", id(xtend_tariff_sent_e));
+                  if (id(xtend_tariff_actual_low) != id(xtend_tariff_sent_e)) append("P142", id(xtend_tariff_sent_e));
+                  if (id(xtend_tariff_actual_gas) != id(xtend_tariff_sent_g)) append("P144", id(xtend_tariff_sent_g));
+                }
+                payload += "}}";
+                id(xtend_tariff_body) = payload;
+                id(xtend_tariff_post_attempts)++;
+                id(xtend_tariff_has_post) = true;
+                id(xtend_tariff_post_ms) = millis();
+                id(xtend_http_busy) = true;
+                id(xtend_tariff_stage) = 3;
+                id(xtend_tariff_request_epoch) = id(xtend_tariff_wifi_epoch);
+                id(xtend_tariff_actual_valid) = false;
+                id(xtend_tariff_prewrite) = false;
+                // Consume one-shot permission before dispatch. No automatic replay when disabled.
+                id(xtend_tariff_manual_pending) = false;
+                ESP_LOGI("xtend_tariff", "POST %s", payload.c_str());
+            - http_request.post:
+                url: "http://10.20.30.1/api/params/values"
+                request_headers:
+                  Host: mydevice.intergas.nl
+                  Origin: "http://mydevice.intergas.nl"
+                  Referer: "http://mydevice.intergas.nl/settings"
+                  Content-Type: "text/plain;charset=UTF-8"
+                  Accept: application/json
+                  Cookie: !lambda 'return id(xtend_tariff_cookie).c_str();'
+                body: !lambda 'return id(xtend_tariff_body);'
+                capture_response: true
+                max_response_buffer_size: 8192
+                on_response:
+                  then:
+                    - lambda: |-
+                        id(xtend_http_busy) = false;
+                        id(xtend_tariff_stage) = 0;
+                        if (!id(xtend_wifi).is_connected() || id(xtend_tariff_request_epoch) != id(xtend_tariff_wifi_epoch)) {
+                          id(xtend_tariff_fail).execute("POST: WiFi veranderd", true);
+                          return;
+                        }
+                        if (response->status_code != 200) {
+                          id(xtend_tariff_fail).execute("POST: HTTP " + std::to_string(response->status_code),
+                              response->status_code == 401 || response->status_code == 403);
+                          return;
+                        }
+                        int high = -1, low = -1, gas = -1, mode = -1;
+                        bool ok = (response->content_length == 0 || body.size() >= response->content_length) &&
+                            json::parse_json(body, [&](JsonObject root) -> bool {
+                              if (!root["params"].is<JsonObject>()) return false;
+                              JsonObject p = root["params"].as<JsonObject>();
+                              if (!p["P140"].is<int>() || !p["P142"].is<int>() ||
+                                  !p["P144"].is<int>() || !p["P100"].is<int>()) return false;
+                              high = p["P140"].as<int>(); low = p["P142"].as<int>();
+                              gas = p["P144"].as<int>(); mode = p["P100"].as<int>();
+                              return high >= 0 && high <= 9999 && low >= 0 && low <= 9999 &&
+                                     gas >= 0 && gas <= 9999 && mode >= 0 && mode <= 255;
+                            });
+                        if (!ok) {
+                          id(xtend_tariff_fail).execute("POST: onvolledige/ongeldige parameters", true);
+                          return;
+                        }
+                        // Compare with the immutable snapshot actually sent, not a new HA heartbeat.
+                        if (id(xtend_tariff_sent_mode) != -1) {
+                          if (mode != id(xtend_tariff_sent_mode)) {
+                            id(xtend_tariff_fail).execute("POST: teruggelezen P100 wijkt af", false);
+                            return;
+                          }
+                        } else if (high != id(xtend_tariff_sent_e) || low != id(xtend_tariff_sent_e) || gas != id(xtend_tariff_sent_g)) {
+                          id(xtend_tariff_fail).execute("POST: teruggelezen tarieven wijken af", false);
+                          return;
+                        }
+                        id(xtend_tariff_actual_high) = high;
+                        id(xtend_tariff_actual_low) = low;
+                        id(xtend_tariff_actual_gas) = gas;
+                        id(xtend_tariff_actual_mode) = mode;
+                        id(xtend_tariff_actual_valid) = true;
+                        id(xtend_tariff_has_check) = true;
+                        id(xtend_tariff_checked_ms) = millis();
+                        id(xtend_tariff_read_pending) = false;
+                        id(xtend_tariff_retry_ms) = 0;
+                        id(xtend_tariff_error).clear();
+                        id(xtend_tariff_prewrite) = false;
+                        id(xtend_tariff_manual_pending) = false;
+                        id(xtend_tariff_post_verified)++;
+                        id(xtend_tariff_fail_count) = 0;
+                        char msg[100];
+                        snprintf(msg, sizeof(msg), "POST OK: P140=%d P142=%d P144=%d P100=%d", high, low, gas, mode);
+                        id(xtend_tariff_last_result).publish_state(msg);
+                        ESP_LOGI("xtend_tariff", "%s", msg);
+                on_error:
+                  then:
+                    - lambda: |-
+                        id(xtend_http_busy) = false;
+                        id(xtend_tariff_stage) = 0;
+                        id(xtend_tariff_fail).execute("POST: HTTP mislukt; eerst teruglezen", false);
+
+  # Experimental API fields: never request them from the normal polling loop.
+  - id: xtend_econ_probe
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return id(xtend_wifi).is_connected() && !id(xtend_http_busy);'
+          then:
+            - lambda: |-
+                id(xtend_http_busy) = true;
+                id(xtend_econ_probe_field) = id(xtend_econ_field_select).current_option().c_str();
+                const auto &field = id(xtend_econ_probe_field);
+                if (field == "f9c9") id(xtend_econ_min_cop_raw).publish_state(NAN);
+                if (field == "f934") id(xtend_econ_avg_cop_raw).publish_state(NAN);
+                if (field == "f938") id(xtend_econ_device_state_raw).publish_state(NAN);
+                if (field == "f969") id(xtend_econ_bivalent_state_raw).publish_state(NAN);
+                if (field == "f9f2") id(xtend_econ_flags_raw).publish_state(NAN);
+                if (field == "f94e") id(xtend_econ_flags2_raw).publish_state(NAN);
+                id(xtend_econ_probe_result).publish_state(field + ": uitlezen...");
+                ESP_LOGI("xtend_econ", "Handmatige diagnose: %s", field.c_str());
+            - http_request.get:
+                url: !lambda |-
+                  return std::string("http://10.20.30.1/api/stats/values?fields=") + id(xtend_econ_probe_field);
+                capture_response: true
+                max_response_buffer_size: 1024
+                on_response:
+                  then:
+                    - lambda: |-
+                        id(xtend_http_busy) = false;
+                        const auto &field = id(xtend_econ_probe_field);
+                        if (response->status_code != 200) {
+                          const std::string msg = field + ": HTTP " + std::to_string(response->status_code);
+                          id(xtend_econ_probe_result).publish_state(msg);
+                          ESP_LOGW("xtend_econ", "%s", msg.c_str());
+                          return;
+                        }
+                        bool ok = json::parse_json(body, [](JsonObject root) -> bool {
+                          const auto &field = id(xtend_econ_probe_field);
+                          if (!root["stats"].is<JsonObject>()) return false;
+                          JsonObject stats = root["stats"].as<JsonObject>();
+                          JsonVariant v = stats[field.c_str()];
+                          if (v.isNull() || !v.is<int>()) return false;
+                          const int value = v.as<int>();
+                          const bool wide = field == "f9f2" || field == "f94e";
+                          if (value < 0 || value > (wide ? 65535 : 255)) return false;
+                          const float raw = static_cast<float>(value);
+                          if (field == "f9c9") id(xtend_econ_min_cop_raw).publish_state(raw);
+                          if (field == "f934") id(xtend_econ_avg_cop_raw).publish_state(raw);
+                          if (field == "f938") id(xtend_econ_device_state_raw).publish_state(raw);
+                          if (field == "f969") id(xtend_econ_bivalent_state_raw).publish_state(raw);
+                          if (field == "f9f2") id(xtend_econ_flags_raw).publish_state(raw);
+                          if (field == "f94e") id(xtend_econ_flags2_raw).publish_state(raw);
+                          const std::string msg = field + " = " + std::to_string(value) + " (raw)";
+                          id(xtend_econ_probe_result).publish_state(msg);
+                          ESP_LOGI("xtend_econ", "%s", msg.c_str());
+                          return true;
+                        });
+                        if (!ok) {
+                          const std::string msg = field + ": geen geldig raw veld";
+                          id(xtend_econ_probe_result).publish_state(msg);
+                          ESP_LOGW("xtend_econ", "%s; antwoord: %.240s", msg.c_str(), body.c_str());
+                        }
+                on_error:
+                  then:
+                    - lambda: |-
+                        id(xtend_http_busy) = false;
+                        const std::string msg = id(xtend_econ_probe_field) + ": HTTP mislukt";
+                        id(xtend_econ_probe_result).publish_state(msg);
+                        ESP_LOGW("xtend_econ", "%s", msg.c_str());
+          else:
+            - lambda: |-
+                id(xtend_econ_probe_result).publish_state("Niet uitgevoerd: WiFi offline of HTTP bezet");
+                ESP_LOGW("xtend_econ", "Diagnose overgeslagen: WiFi offline of HTTP bezet");
+
+  # In case GATT never connects or on_disconnect never fires, resume retries.
+  - id: xtend_bot_press_guard
+    mode: restart
+    then:
+      - delay: 30s
+      - if:
+          condition:
+            lambda: 'return id(xtend_bot_press_pending);'
+          then:
+            - lambda: |-
+                ESP_LOGW("switchbot", "BLE timeout na 30s; retry-manager hervat");
+                const bool was_auto = id(xtend_bot_press_auto);
+                id(xtend_bot_press_pending) = false;
+                id(xtend_bot_press_auto) = false;
+                id(xtend_bot_status).publish_state("BLE timeout");
+                if (was_auto) id(xtend_bot_auto_resume).execute();
+
+  # After the Bot has pressed (or failed), wait 20 seconds before WiFi retry.
+  # Does not trigger another Bot press; the outage latch stays set.
+  - id: xtend_bot_auto_resume
+    mode: single
+    then:
+      - delay: 20s
+      - lambda: |-
+          if (id(wifi_phase) == 5 && !id(xtend_wifi).is_connected()) {
+            id(wifi_wait_length_ms) = 1000U;
+            id(wifi_next_retry_ms) = millis() + 1000U;
+            id(wifi_phase) = 2;
+            ESP_LOGI("switchbot", "Automatisch herstel afgerond; nieuwe Xtend WiFi poging over 1s");
+            id(xtend_bot_status).publish_state("WiFi opnieuw proberen");
+          }
+
+  # Trigger after five failed fast WiFi windows; WiFi radio was disabled.
+  # The BLE address type is learned from advertisements as in working v4.
+  - id: xtend_bot_auto_recovery
+    mode: single
+    then:
+      - delay: 750ms
+      - if:
+          condition:
+            lambda: |-
+              return id(wifi_phase) == 5 &&
+                     !id(xtend_wifi).is_connected() &&
+                     id(xtend_bot_address_known) &&
+                     id(xtend_bot_auto_enabled).state &&
+                     !id(xtend_bot_press_pending);
+          then:
+            - lambda: |-
+                id(xtend_bot_press_pending) = true;
+                id(xtend_bot_press_auto) = true;
+                id(xtend_bot_command_dispatched) = false;
+                id(xtend_bot_status).publish_state("Auto: BLE verbinden");
+                ESP_LOGW("switchbot", "Na 5 mislukte WiFi pogingen: 1x Bot drukken");
+            - script.execute: xtend_bot_press_guard
+            - lambda: |-
+                id(xtend_bot).connect();
+          else:
+            - lambda: |-
+                ESP_LOGW("switchbot", "Auto-BLE overgeslagen; normale WiFi retries hervatten");
+                id(xtend_bot_status).publish_state("Auto: overgeslagen");
+            - script.execute: xtend_bot_auto_resume
+
+  # Full brightness on activity; dim after 30 seconds without a button press.
+  - id: display_auto_dim
+    mode: restart
+    then:
+      - light.turn_on:
+          id: lcd_backlight
+          brightness: 100%
+          transition_length: 0s
+      - delay: 30s
+      - light.turn_on:
+          id: lcd_backlight
+          brightness: 33%
+          transition_length: 1200ms
+
+  # Begin a new 12-second connection window, turning off the radio first.
+  - id: xtend_start_attempt
+    mode: restart
+    then:
+      - lambda: |-
+          id(wifi_phase) = 4;
+      - wifi.disable:
+      - delay: 350ms
+      - lambda: |-
+          if (id(wifi_fast_attempts) < 5) id(wifi_fast_attempts)++;
+          id(wifi_attempt_started_ms) = millis();
+          id(wifi_phase) = 1;
+          ESP_LOGI("xtend", "Connecting: fast attempts=%d, backoff=%d min",
+                   id(wifi_fast_attempts), id(wifi_backoff_minutes));
+      - wifi.enable:
+
+  # A connection window expired; radio off until the exact next deadline.
+  - id: xtend_attempt_failed
+    mode: restart
+    then:
+      - lambda: |-
+          uint32_t pause_ms = 1500U;
+          if (id(wifi_fast_attempts) >= 5) {
+            if (id(wifi_backoff_minutes) < 5) id(wifi_backoff_minutes)++;
+            pause_ms = static_cast<uint32_t>(id(wifi_backoff_minutes)) * 60000U;
+            if (!id(wifi_auto_nav_done)) {
+              id(current_page) = 1;  // once per outage, after 5 failed windows
+              id(wifi_auto_nav_done) = true;
+            }
+          }
+          id(wifi_wait_length_ms) = pause_ms;
+          id(wifi_next_retry_ms) = millis() + pause_ms;
+          id(wifi_phase) = 2;
+          // The Bot may send at most once per outage and once every 30 min.
+          const bool gap_ok = !id(xtend_bot_auto_started) ||
+               static_cast<uint32_t>(millis() - id(xtend_bot_last_auto_ms)) >= 1800000U;
+          if (id(wifi_fast_attempts) >= 5 &&
+              id(xtend_bot_auto_enabled).state &&
+              !id(xtend_bot_recovery_used) &&
+              !id(xtend_bot_press_pending) &&
+              id(xtend_bot_address_known) && gap_ok) {
+            // Reserve this attempt BEFORE connecting so a restart cannot loop.
+            id(xtend_bot_recovery_used) = true;
+            id(xtend_bot_auto_started) = true;
+            id(xtend_bot_last_auto_ms) = millis();
+            id(wifi_phase) = 5;
+            ESP_LOGW("xtend", "Auto herstel: Xtend WiFi uit, SwitchBot start zo");
+          } else {
+            ESP_LOGW("xtend", "Xtend unavailable. Retry in %u seconds",
+                     static_cast<unsigned>(pause_ms / 1000U));
+          }
+      - wifi.disable:
+      - if:
+          condition:
+            lambda: 'return id(wifi_phase) == 5;'
+          then:
+            - script.execute: xtend_bot_auto_recovery
+
+  # Hold action: respect connected WiFi; otherwise restart the retry cycle.
+  - id: xtend_manual_retry
+    mode: restart
+    then:
+      - lambda: |-
+          id(current_page) = 1;
+          id(feedback_until_ms) = millis() + 1200U;
+          id(feedback_was_connected) = id(xtend_wifi).is_connected();
+          if (!id(feedback_was_connected) && id(wifi_phase) != 5) {
+            id(wifi_fast_attempts) = 0;
+            id(wifi_backoff_minutes) = 0;
+            id(wifi_phase) = 4;
+            id(xtend_start_attempt).execute();
+            ESP_LOGI("xtend", "Manual WiFi retry requested");
+          } else {
+            ESP_LOGI("xtend", "Manual retry ignored: WiFi connected or Bot recovery active");
+          }
+
+# State machine: one controlled attempt window at a time.
+interval:
+  # Only poll while the Xtend AP is associated. At rest: zero HTTP requests.
+  - interval: 30s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(xtend_wifi).is_connected() && !id(xtend_http_busy);'
+          then:
+            - lambda: 'id(xtend_http_busy) = true;'
+            - http_request.get:
+                url: "http://10.20.30.1/api/stats/values?fields=503e,5041,5077,5088,5099,50ae,50f2,50f7,6280,629c,62d1,62e7,63b3,63f0,6578,65a7,6a53,6a8e,6ac5,6c8a,7767,77dd,7ed3,7ee6"
+                capture_response: true
+                max_response_buffer_size: 4096
+                on_response:
+                  then:
+                    - lambda: |-
+                        id(xtend_http_busy) = false;
+                        if (response->status_code != 200) {
+                          ESP_LOGW("xtend_api", "HTTP %d", response->status_code);
+                          return;
+                        }
+                        json::parse_json(body, [](JsonObject root) -> bool {
+                          if (!root["stats"].is<JsonObject>()) {
+                            ESP_LOGW("xtend_api", "Missing stats object");
+                            return false;
+                          }
+                          JsonObject stats = root["stats"].as<JsonObject>();
+                          auto publish = [&](const char *key, sensor::Sensor *s,
+                                             float factor, bool filter_invalid) {
+                            JsonVariant v = stats[key];
+                            if (v.isNull()) return;
+                            float raw = v.as<float>();
+                            if (filter_invalid && (raw == 32767.0f || raw == -32767.0f)) {
+                              s->publish_state(NAN);
+                            } else {
+                              s->publish_state(raw * factor);
+                            }
+                          };
+                          publish("503e", id(xtend_thermal_power), 0.001f, true);
+                          publish("50f2", id(xtend_electrical_power), 0.001f, true);
+                          publish("5041", id(xtend_cop), 0.1f, false);
+                          publish("5077", id(xtend_total_thermal_power), 0.001f, true);
+                          publish("5088", id(xtend_boiler_thermal_power), 0.001f, true);
+                          publish("6280", id(xtend_hp_return_temp), 0.01f, true);
+                          publish("62e7", id(xtend_hp_supply_temp), 0.01f, true);
+                          publish("62d1", id(xtend_outdoor_temp), 0.01f, true);
+                          publish("629c", id(xtend_water_flow), 0.01f, true);
+                          publish("7767", id(xtend_requested_temp), 0.01f, true);
+                          publish("7ed3", id(xtend_water_pressure), 0.01f, true);
+                          publish("7ee6", id(xtend_system_supply_temp), 0.01f, true);
+                          publish("65a7", id(xtend_compressor_hz), 0.01f, true);
+                          publish("6c8a", id(xtend_fan_rpm), 1.0f, true);
+                          publish("6a8e", id(xtend_compressor_starts), 1.0f, false);
+                          publish("6a53", id(xtend_defrost_count), 1.0f, false);
+                          publish("6ac5", id(xtend_heating_runtime), 1.0f, false);
+                          publish("63b3", id(xtend_energy_used_total), 1.0f, false);
+                          publish("63f0", id(xtend_energy_generated_total), 1.0f, false);
+                          publish("5099", id(xtend_energy_used_yesterday), 0.1f, true);
+                          publish("50ae", id(xtend_energy_generated_yesterday), 0.1f, true);
+                          publish("50f7", id(xtend_cop_yesterday), 0.1f, false);
+                          // Human-readable working mode and current task.
+                          if (!stats["6578"].isNull()) {
+                            int mode = stats["6578"].as<int>();
+                            const char *label = "Onbekend";
+                            if (mode == 0) label = "Koelen";
+                            else if (mode == 1) label = "Verwarmen";
+                            else if (mode == 2) label = "Ontdooien";
+                            else if (mode == 3) label = "Pumpdown";
+                            id(xtend_working_mode).publish_state(label);
+                          }
+                          if (!stats["77dd"].isNull()) {
+                            int status = stats["77dd"].as<int>();
+                            char unknown_label[36];
+                            const char *label = nullptr;
+                            switch (status) {
+                              case 0: label = "Monitorblokkering"; break;
+                              case 1: label = "Pomp ontluchten"; break;
+                              case 2: label = "Servicemodus"; break;
+                              case 3: label = "Ontdooien"; break;
+                              case 4: label = "Warm tapwater"; break;
+                              case 5: label = "Verwarmen (comfort)"; break;
+                              case 6: label = "Verwarmen (eco)"; break;
+                              case 7: label = "Koelen"; break;
+                              case 8: label = "Tapwater-warmtewisseling"; break;
+                              case 9: label = "Vloerverwarmingprotocol"; break;
+                              case 12: label = "Vorstbeveiliging"; break;
+                              case 13: label = "Pomponderhoud"; break;
+                              case 14: label = "Rust"; break;
+                              case 255: label = "Geen taak"; break;
+                              default:
+                                snprintf(unknown_label, sizeof(unknown_label), "Onbekend (code %d)", status);
+                                label = unknown_label;
+                                break;
+                            }
+                            id(xtend_system_status).publish_state(label);
+                          }
+                          if (id(xtend_hp_supply_temp).has_state() &&
+                              id(xtend_hp_return_temp).has_state() &&
+                              !std::isnan(id(xtend_hp_supply_temp).state) &&
+                              !std::isnan(id(xtend_hp_return_temp).state)) {
+                            id(xtend_delta_t).publish_state(
+                                id(xtend_hp_supply_temp).state - id(xtend_hp_return_temp).state);
+                          } else {
+                            id(xtend_delta_t).publish_state(NAN);
+                          }
+                          id(xtend_last_data_ms) = millis();
+                          id(xtend_data_stale) = false;
+                          return true;
+                        });
+                on_error:
+                  then:
+                    - lambda: |-
+                        id(xtend_http_busy) = false;
+                        ESP_LOGW("xtend_api", "Xtend API unreachable");
+
+  - interval: 5s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          // Saturating monotonic timers remain expired even across millis() wrap.
+          const uint32_t elapsed = now - id(xtend_tariff_watch_tick_ms);
+          id(xtend_tariff_watch_tick_ms) = now;
+          id(xtend_tariff_watch_no_data_ms) += std::min<uint32_t>(elapsed, 3600000U - id(xtend_tariff_watch_no_data_ms));
+          if (id(xtend_tariff_watch_seen))
+            id(xtend_tariff_watch_no_change_ms) += std::min<uint32_t>(elapsed, 86400000U - id(xtend_tariff_watch_no_change_ms));
+          if (id(xtend_tariff_input_valid) &&
+              static_cast<uint32_t>(now - id(xtend_tariff_input_ms)) >= id(xtend_tariff_input_ttl_ms)) {
+            id(xtend_tariff_input_valid) = false;
+            id(xtend_tariff_manual_pending) = false;
+            id(xtend_tariff_prewrite) = false;
+          }
+          if (id(xtend_tariff_manual_pending) &&
+              static_cast<uint32_t>(now - id(xtend_tariff_manual_ms)) >= 120000U) {
+            id(xtend_tariff_manual_pending) = false;
+            id(xtend_tariff_last_result).publish_state("Eenmalig verzoek verlopen");
+          }
+          // Disarm a forgotten one-shot after any failed/expired HA data.
+          if (!id(xtend_wifi).is_connected() || id(xtend_http_busy) || id(xtend_tariff_stage) != 0) return;
+          if (id(xtend_tariff_retry_ms) > 0 &&
+              static_cast<uint32_t>(now - id(xtend_tariff_fail_ms)) < id(xtend_tariff_retry_ms)) return;
+          // Once expired, clear the retry gate so millis() wrap cannot re-arm it.
+          id(xtend_tariff_retry_ms) = 0;
+          if (id(xtend_tariff_has_post) &&
+              static_cast<uint32_t>(now - id(xtend_tariff_post_ms)) >= 60000U) {
+            id(xtend_tariff_has_post) = false;
+          }
+          const bool mode_auto = id(xtend_tariff_auto).state && id(xtend_tariff_mode_auto).state;
+          const bool fallback = id(xtend_tariff_watch_no_data_ms) >= 3600000U ||
+              (id(xtend_tariff_watch_seen) && id(xtend_tariff_watch_no_change_ms) >= 86400000U);
+          const bool allow = id(xtend_tariff_input_valid) &&
+              (id(xtend_tariff_manual_pending) || (id(xtend_tariff_auto).state && !(mode_auto && fallback)));
+          const bool known = id(xtend_tariff_actual_valid);
+          const bool match = known && id(xtend_tariff_input_valid) &&
+              id(xtend_tariff_actual_high) == id(xtend_tariff_input_e) &&
+              id(xtend_tariff_actual_low) == id(xtend_tariff_input_e) &&
+              id(xtend_tariff_actual_gas) == id(xtend_tariff_input_g);
+          const bool hourly = !id(xtend_tariff_has_check) ||
+              static_cast<uint32_t>(now - id(xtend_tariff_checked_ms)) >= 3600000U;
+          const bool recent_read = id(xtend_tariff_prewrite) && !hourly &&
+              static_cast<uint32_t>(now - id(xtend_tariff_checked_ms)) < 60000U;
+          // Fallback writes P100 alone, even if HA input is invalid. Recovery first
+          // synchronizes and verifies all tariffs, then changes P100 in a separate POST.
+          id(xtend_tariff_mode_target) = -1;
+          if (mode_auto && known) {
+            if (fallback && id(xtend_tariff_actual_mode) == 3) id(xtend_tariff_mode_target) = 1;
+            else if (!fallback && match && id(xtend_tariff_actual_mode) == 1) id(xtend_tariff_mode_target) = 3;
+          }
+          const bool write_due = ((allow && !match) || id(xtend_tariff_mode_target) != -1) && !id(xtend_tariff_has_post);
+          // Always GET immediately before a changed POST (unless a fresh GET already exists).
+          const bool read_due = id(xtend_tariff_read_pending) || !known || hourly ||
+              (write_due && !recent_read);
+          if (read_due || write_due) {
+            if (id(xtend_tariff_cookie).empty()) id(xtend_tariff_auth).execute();
+            else if (read_due) id(xtend_tariff_read).execute();
+            else id(xtend_tariff_write).execute();
+            return;
+          }
+          if (match && id(xtend_tariff_manual_pending)) {
+            id(xtend_tariff_manual_pending) = false;
+            id(xtend_tariff_last_result).publish_state("Tarieven al gelijk; geen POST");
+          }
+
+  # Data should never remain frozen when the Xtend AP disappears.
+  - interval: 5s
+    then:
+      - lambda: |-
+          const uint32_t last = id(xtend_last_data_ms);
+          if (!id(xtend_data_stale) &&
+              (last == 0 || (millis() - last) >= 60000U)) {
+            id(xtend_data_stale) = true;
+            id(xtend_thermal_power).publish_state(NAN);
+            id(xtend_electrical_power).publish_state(NAN);
+            id(xtend_cop).publish_state(NAN);
+            id(xtend_total_thermal_power).publish_state(NAN);
+            id(xtend_boiler_thermal_power).publish_state(NAN);
+            id(xtend_hp_return_temp).publish_state(NAN);
+            id(xtend_hp_supply_temp).publish_state(NAN);
+            id(xtend_outdoor_temp).publish_state(NAN);
+            id(xtend_water_flow).publish_state(NAN);
+            id(xtend_requested_temp).publish_state(NAN);
+            id(xtend_water_pressure).publish_state(NAN);
+            id(xtend_system_supply_temp).publish_state(NAN);
+            id(xtend_compressor_hz).publish_state(NAN);
+            id(xtend_fan_rpm).publish_state(NAN);
+            id(xtend_compressor_starts).publish_state(NAN);
+            id(xtend_defrost_count).publish_state(NAN);
+            id(xtend_heating_runtime).publish_state(NAN);
+            id(xtend_energy_used_total).publish_state(NAN);
+            id(xtend_energy_generated_total).publish_state(NAN);
+            id(xtend_energy_used_yesterday).publish_state(NAN);
+            id(xtend_energy_generated_yesterday).publish_state(NAN);
+            id(xtend_cop_yesterday).publish_state(NAN);
+            id(xtend_delta_t).publish_state(NAN);
+            id(xtend_working_mode).publish_state("Geen data");
+            id(xtend_system_status).publish_state("Geen data");
+            ESP_LOGW("xtend_api", "Measurements stale: marking unknown");
+          }
+  - interval: 100ms
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+
+          // Fire the long-press action while the button is still held.
+          if (id(screen_button).state && !id(hold_fired) &&
+              static_cast<uint32_t>(now - id(press_started_ms)) >= 1500U) {
+            id(hold_fired) = true;
+            id(xtend_manual_retry).execute();
+          }
+
+          const bool connected = id(xtend_wifi).is_connected();
+          if (connected) {
+            if (id(wifi_phase) != 3) {
+              ESP_LOGI("xtend", "Connected to Xtend WiFi");
+              id(wifi_phase) = 3;
+              id(wifi_fast_attempts) = 0;
+              id(wifi_backoff_minutes) = 0;
+              id(wifi_auto_nav_done) = false;  // next outage can show once
+              id(xtend_wifi_stable_since_ms) = now;
+            }
+            // Re-arm only when connected 2 minutes AND API data is fresh.
+            if (id(xtend_bot_recovery_used) && !id(xtend_data_stale) &&
+                static_cast<uint32_t>(now - id(xtend_wifi_stable_since_ms)) >= 120000U) {
+              id(xtend_bot_recovery_used) = false;
+              ESP_LOGI("switchbot", "Auto herstel weer beschikbaar: WiFi+API 2 min stabiel");
+            }
+            return;
+          }
+
+          if (id(wifi_phase) == 3) {
+            // An established link has just been lost.
+            ESP_LOGW("xtend", "Xtend WiFi lost; starting new retry cycle");
+            id(xtend_tariff_wifi_epoch)++;
+            id(xtend_tariff_cookie).clear();
+            id(xtend_tariff_actual_valid) = false;
+            id(xtend_tariff_prewrite) = false;
+            id(xtend_tariff_read_pending) = true;
+            id(xtend_tariff_manual_pending) = false;
+            id(wifi_phase) = 0;
+            id(wifi_fast_attempts) = 0;
+            id(wifi_backoff_minutes) = 0;
+            id(wifi_auto_nav_done) = false;
+            id(xtend_wifi_stable_since_ms) = 0;
+          }
+
+          // Auto-BLE is running; do not restart WiFi until it finishes + 20s.
+          if (id(wifi_phase) == 5) return;
+
+          if (id(wifi_phase) == 0 ||
+              (id(wifi_phase) == 2 &&
+               static_cast<int32_t>(now - id(wifi_next_retry_ms)) >= 0)) {
+            id(xtend_start_attempt).execute();
+            return;
+          }
+
+          if (id(wifi_phase) == 1 &&
+              static_cast<uint32_t>(now - id(wifi_attempt_started_ms)) >= 12000U) {
+            id(xtend_attempt_failed).execute();
+          }
+
+binary_sensor:
+  - platform: template
+    id: xtend_tariff_input_ok
+    name: "Xtend ANWB tarieven geldig"
+    entity_category: diagnostic
+    lambda: |-
+      return id(xtend_tariff_input_valid) &&
+          static_cast<uint32_t>(millis() - id(xtend_tariff_input_ms)) < id(xtend_tariff_input_ttl_ms);
+  - platform: template
+    id: xtend_tariff_fallback_due
+    name: "Xtend economische fallback vereist"
+    entity_category: diagnostic
+    lambda: |-
+      return id(xtend_tariff_auto).state && id(xtend_tariff_mode_auto).state &&
+          (id(xtend_tariff_watch_no_data_ms) >= 3600000U ||
+           (id(xtend_tariff_watch_seen) && id(xtend_tariff_watch_no_change_ms) >= 86400000U));
+  - platform: template
+    id: xtend_tariff_actual_ok
+    name: "Xtend tariefparameters beschikbaar"
+    entity_category: diagnostic
+    lambda: |-
+      return id(xtend_wifi).is_connected() && id(xtend_tariff_actual_valid) &&
+          static_cast<uint32_t>(millis() - id(xtend_tariff_checked_ms)) < 3900000U;
+  - platform: template
+    id: xtend_tariff_synced
+    name: "Xtend tarieven gesynchroniseerd"
+    entity_category: diagnostic
+    lambda: |-
+      return id(xtend_tariff_input_ok).state && id(xtend_tariff_actual_ok).state &&
+          id(xtend_tariff_actual_high) == id(xtend_tariff_input_e) &&
+          id(xtend_tariff_actual_low) == id(xtend_tariff_input_e) &&
+          id(xtend_tariff_actual_gas) == id(xtend_tariff_input_g);
+  - platform: template
+    name: "Xtend tariefcookie beschikbaar"
+    entity_category: diagnostic
+    lambda: 'return id(xtend_wifi).is_connected() && !id(xtend_tariff_cookie).empty();'
+
+  # ON as soon as the AtomS3R is associated with the Xtend's WiFi AP.
+  # This is independent of the Ethernet and Xtend HTTP API status.
+  - platform: template
+    id: xtend_wifi_connected
+    name: "Xtend WiFi verbonden"
+    device_class: connectivity
+    lambda: |-
+      return id(xtend_wifi).is_connected();
+
+  # ON only while the local Xtend API has returned recent valid data.
+  - platform: template
+    id: xtend_api_ok
+    name: "Xtend API data beschikbaar"
+    device_class: connectivity
+    lambda: |-
+      return id(xtend_last_data_ms) != 0 && !id(xtend_data_stale);
+  - platform: gpio
+    id: screen_button
+    internal: true
+    pin:
+      number: GPIO41
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 25ms
+      - delayed_off: 25ms
+    on_press:
+      then:
+        - lambda: |-
+            id(press_started_ms) = millis();
+            id(hold_fired) = false;
+        - script.execute: display_auto_dim
+    on_release:
+      then:
+        - lambda: |-
+            const uint32_t held = millis() - id(press_started_ms);
+            if (!id(hold_fired)) {
+              if (held < 1500U) {
+                id(current_page) = (id(current_page) + 1) % 4;
+              } else {
+                // Edge case: released just after threshold, between timer ticks.
+                id(xtend_manual_retry).execute();
+              }
+            }
+            id(press_started_ms) = 0;
+            id(hold_fired) = false;
+
+# Values for the display and for Home Assistant.
+text_sensor:
+  - platform: template
+    id: xtend_tariff_last_result
+    name: "Xtend laatste tariefactie"
+    icon: mdi:clipboard-text-outline
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: xtend_tariff_watchdog_status
+    name: "Xtend economische watchdog status"
+    entity_category: diagnostic
+    icon: mdi:shield-refresh
+    update_interval: 5s
+    lambda: |-
+      if (!id(xtend_tariff_auto).state || !id(xtend_tariff_mode_auto).state) return {"Uit - P100 handmatig"};
+      if (id(xtend_tariff_actual_ok).state && id(xtend_tariff_actual_mode) != 1 && id(xtend_tariff_actual_mode) != 3)
+        return {"P100 andere modus - geen ingreep"};
+      const bool no_data = id(xtend_tariff_watch_no_data_ms) >= 3600000U;
+      const bool frozen = id(xtend_tariff_watch_seen) && id(xtend_tariff_watch_no_change_ms) >= 86400000U;
+      if (no_data || frozen) {
+        const bool applied = id(xtend_tariff_actual_ok).state && id(xtend_tariff_actual_mode) == 1;
+        if (no_data) return {applied ? "Fallback P100=1 - geen geldige data" : "Fallback vereist - geen geldige data"};
+        return {applied ? "Fallback P100=1 - stroomprijs 24u gelijk" : "Fallback vereist - stroomprijs 24u gelijk"};
+      }
+      if (!id(xtend_tariff_input_ok).state) return {"Wacht op geldige prijzen"};
+      if (id(xtend_tariff_actual_ok).state && id(xtend_tariff_actual_mode) == 3 && id(xtend_tariff_synced).state)
+        return {"Economisch actief (P100=3)"};
+      return {"Wacht op bevestigde prijzen en P100=3"};
+  - platform: template
+    id: xtend_tariff_status
+    name: "Xtend tariefstatus"
+    icon: mdi:cash-clock
+    entity_category: diagnostic
+    update_interval: 2s
+    lambda: |-
+      if (!id(xtend_wifi).is_connected()) return {"Xtend WiFi offline"};
+      if (id(xtend_tariff_stage) == 1) return {"Authenticeren"};
+      if (id(xtend_tariff_stage) == 2) return {"Tarieven uitlezen"};
+      if (id(xtend_tariff_stage) == 3) return {"Tarieven schrijven"};
+      if (!id(xtend_tariff_error).empty()) return {"Fout - wacht op nieuwe controle"};
+      if (id(xtend_tariff_fallback_due).state) return {"Watchdog - zie economische fallback"};
+      if (!id(xtend_tariff_input_ok).state) return {"Geen geldige ANWB tarieven - geen tarief-POST"};
+      if (!id(xtend_tariff_actual_ok).state) return {"Wacht op bevestigde parameters"};
+      if (id(xtend_tariff_synced).state) {
+        if (id(xtend_tariff_auto).state) return {"Gesynchroniseerd - auto aan"};
+        return {"Gesynchroniseerd - auto uit"};
+      }
+      if (id(xtend_tariff_auto).state || id(xtend_tariff_manual_pending)) return {"Afwijkend - wacht op synchronisatie"};
+      return {"Afwijkend - auto uit"};
+
+  - platform: template
+    id: xtend_econ_probe_result
+    name: "Xtend economische diagnose resultaat"
+    icon: mdi:clipboard-text-outline
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: xtend_bot_status
+    name: "Xtend SwitchBot status"
+    icon: mdi:robot
+    update_interval: never
+  - platform: template
+    name: "Xtend SwitchBot laatste bediening"
+    icon: mdi:history
+    update_interval: 30s
+    lambda: |-
+      if (id(xtend_bot_last_action_kind) == 1) return {"Handmatig"};
+      if (id(xtend_bot_last_action_kind) == 2) return {"Automatisch"};
+      return {"Nog geen"};
+  - platform: ethernet_info
+    ip_address:
+      id: eth_ip
+      name: "Ethernet IP"
+  - platform: wifi_info
+    ip_address:
+      id: wifi_ip
+      name: "Xtend WiFi IP"
+  - platform: template
+    name: "Xtend WiFi verbinding"
+    update_interval: 10s
+    lambda: |-
+      if (id(xtend_wifi).is_connected()) return {"Verbonden"};
+      if (id(wifi_phase) == 2) return {"Wachten"};
+      return {"Verbinden"};
+
+  - platform: template
+    id: xtend_working_mode
+    name: "Xtend bedrijfsmodus"
+    icon: mdi:heat-pump
+  - platform: template
+    id: xtend_system_status
+    name: "Xtend systeemstatus"
+    icon: mdi:state-machine
+
+sensor:
+  - platform: template
+    id: xtend_tariff_desired_e
+    name: "Xtend ANWB stroomtarief"
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 5s
+    unit_of_measurement: "€/kWh"
+    lambda: |-
+      return id(xtend_tariff_input_ok).state ? id(xtend_tariff_input_e) / 100.0f : NAN;
+
+  - platform: template
+    id: xtend_tariff_desired_g
+    name: "Xtend ANWB gastarief"
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 5s
+    unit_of_measurement: "€/m³"
+    lambda: |-
+      return id(xtend_tariff_input_ok).state ? id(xtend_tariff_input_g) / 100.0f : NAN;
+
+  - platform: template
+    id: xtend_tariff_confirmed_high
+    name: "Xtend bevestigd stroomtarief hoog"
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 5s
+    unit_of_measurement: "€/kWh"
+    lambda: |-
+      return id(xtend_tariff_actual_ok).state ? id(xtend_tariff_actual_high) / 100.0f : NAN;
+
+  - platform: template
+    id: xtend_tariff_confirmed_low
+    name: "Xtend bevestigd stroomtarief laag"
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 5s
+    unit_of_measurement: "€/kWh"
+    lambda: |-
+      return id(xtend_tariff_actual_ok).state ? id(xtend_tariff_actual_low) / 100.0f : NAN;
+
+  - platform: template
+    id: xtend_tariff_confirmed_gas
+    name: "Xtend bevestigd gastarief"
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 5s
+    unit_of_measurement: "€/m³"
+    lambda: |-
+      return id(xtend_tariff_actual_ok).state ? id(xtend_tariff_actual_gas) / 100.0f : NAN;
+
+  - platform: template
+    id: xtend_tariff_confirmed_mode
+    name: "Xtend hybride bedrijfsmodus P100"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      return id(xtend_tariff_actual_ok).state ? static_cast<float>(id(xtend_tariff_actual_mode)) : NAN;
+
+  - platform: template
+    id: xtend_tariff_break_even
+    name: "Xtend economisch COP omslagpunt indicatief"
+    entity_category: diagnostic
+    accuracy_decimals: 2
+    update_interval: 5s
+    lambda: |-
+      if (!id(xtend_tariff_input_ok).state || id(xtend_tariff_input_g) <= 0) return NAN;
+      return 8.8f * id(xtend_tariff_input_e) / id(xtend_tariff_input_g);
+
+  - platform: template
+    id: xtend_tariff_check_age
+    name: "Xtend laatste tariefcontrole geleden"
+    entity_category: diagnostic
+    accuracy_decimals: 1
+    update_interval: 5s
+    unit_of_measurement: "min"
+    icon: mdi:clock-outline
+    lambda: |-
+      if (!id(xtend_tariff_has_check)) return NAN;
+      return static_cast<float>(static_cast<uint32_t>(millis() - id(xtend_tariff_checked_ms))) / 60.0f / 1000.0f;
+
+  - platform: template
+    id: xtend_tariff_watch_no_change_hours
+    name: "Xtend stroomtarief ongewijzigd sinds"
+    entity_category: diagnostic
+    unit_of_measurement: "h"
+    accuracy_decimals: 2
+    update_interval: 30s
+    lambda: |-
+      if (!id(xtend_tariff_watch_seen)) return NAN;
+      return id(xtend_tariff_watch_no_change_ms) / 3600000.0f;
+  - platform: template
+    id: xtend_tariff_watch_no_data_minutes
+    name: "Xtend zonder geldige tarieven sinds"
+    entity_category: diagnostic
+    unit_of_measurement: "min"
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      return id(xtend_tariff_watch_no_data_ms) / 60000.0f;
+  - platform: template
+    id: xtend_tariff_attempt_count
+    name: "Xtend tarief POST pogingen sinds boot"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 5s
+    icon: mdi:counter
+    lambda: |-
+      return static_cast<float>(id(xtend_tariff_post_attempts));
+
+  - platform: template
+    id: xtend_tariff_success_count
+    name: "Xtend tarief POST bevestigd sinds boot"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 5s
+    icon: mdi:counter
+    lambda: |-
+      return static_cast<float>(id(xtend_tariff_post_verified));
+
+  # Manual diagnostic snapshots; not live measurements or scaled COP values.
+  - platform: template
+    id: xtend_econ_min_cop_raw
+    name: "Xtend minimale COP-drempel raw"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: xtend_econ_avg_cop_raw
+    name: "Xtend gemiddelde hybride COP raw"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: xtend_econ_device_state_raw
+    name: "Xtend warmtebron status raw"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: xtend_econ_bivalent_state_raw
+    name: "Xtend bivalente regeling status raw"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: xtend_econ_flags_raw
+    name: "Xtend hybride flags raw"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: xtend_econ_flags2_raw
+    name: "Xtend hybride flags 2 raw"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    name: "Xtend SwitchBot commando's totaal"
+    icon: mdi:counter
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: 'return static_cast<float>(id(xtend_bot_command_count));'
+  - platform: template
+    name: "Xtend SwitchBot automatische commando's"
+    icon: mdi:counter
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: 30s
+    lambda: 'return static_cast<float>(id(xtend_bot_auto_command_count));'
+  - platform: template
+    id: xtend_bot_battery
+    name: "SwitchBot Bot batterij"
+    icon: mdi:battery-bluetooth
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+    update_interval: never
+
+  - platform: template
+    name: "Xtend WiFi nieuwe poging over"
+    internal: true
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: |-
+      if (id(wifi_phase) != 2) return 0.0f;
+      const int32_t ms = static_cast<int32_t>(id(wifi_next_retry_ms) - millis());
+      return ms > 0 ? static_cast<float>((ms + 999) / 1000) : 0.0f;
+  - platform: template
+    name: "Xtend WiFi snelle poging"
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: |-
+      return static_cast<float>(id(wifi_fast_attempts));
+
+  # Local Xtend API, only updated after valid JSON arrives.
+  - platform: template
+    id: xtend_thermal_power
+    name: "Xtend thermisch vermogen warmtepomp"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_electrical_power
+    name: "Xtend elektrisch vermogen warmtepomp"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_cop
+    name: "Xtend actuele COP"
+    state_class: measurement
+    accuracy_decimals: 1
+  - platform: template
+    id: xtend_total_thermal_power
+    name: "Xtend totaal thermisch vermogen"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_boiler_thermal_power
+    name: "Xtend thermisch vermogen cv-ketel"
+    unit_of_measurement: "kW"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_hp_return_temp
+    name: "Xtend retourtemperatuur warmtepomp"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_hp_supply_temp
+    name: "Xtend aanvoertemperatuur warmtepomp"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_outdoor_temp
+    name: "Xtend buitentemperatuur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_water_flow
+    name: "Xtend waterdebiet"
+    unit_of_measurement: "L/min"
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_requested_temp
+    name: "Xtend gevraagde watertemperatuur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_water_pressure
+    name: "Xtend cv-waterdruk"
+    unit_of_measurement: "bar"
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_system_supply_temp
+    name: "Xtend systeem aanvoertemperatuur"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_compressor_hz
+    name: "Xtend compressorfrequentie"
+    unit_of_measurement: "Hz"
+    device_class: frequency
+    state_class: measurement
+    accuracy_decimals: 2
+  - platform: template
+    id: xtend_fan_rpm
+    name: "Xtend ventilatorsnelheid"
+    unit_of_measurement: "rpm"
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: template
+    id: xtend_compressor_starts
+    name: "Xtend compressorstarts"
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    id: xtend_defrost_count
+    name: "Xtend ontdooicycli"
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    id: xtend_heating_runtime
+    name: "Xtend verwarmingsuren"
+    unit_of_measurement: "h"
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    id: xtend_energy_used_total
+    name: "Xtend elektrische energie totaal"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    id: xtend_energy_generated_total
+    name: "Xtend thermische energie totaal"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 0
+  - platform: template
+    id: xtend_energy_used_yesterday
+    name: "Xtend elektrische energie gisteren"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: measurement
+    accuracy_decimals: 1
+  - platform: template
+    id: xtend_energy_generated_yesterday
+    name: "Xtend thermische energie gisteren"
+    unit_of_measurement: "kWh"
+    device_class: energy
+    state_class: measurement
+    accuracy_decimals: 1
+  - platform: template
+    id: xtend_cop_yesterday
+    name: "Xtend COP gisteren"
+    state_class: measurement
+    accuracy_decimals: 1
+  - platform: template
+    id: xtend_delta_t
+    name: "Xtend warmtepomp delta T"
+    unit_of_measurement: "°C"
+    state_class: measurement
+    accuracy_decimals: 2
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 10
+  - file: "gfonts://Roboto"
+    id: font_status
+    size: 12
+  - file: "gfonts://Roboto"
+    id: font_title
+    size: 17
+
+# Keep the display preset and GPIO pins that already work on this AtomS3R.
+display:
+  - platform: mipi_spi
+    id: lcd
+    model: ST7735
+    spi_id: lcd_spi
+    cs_pin: GPIO14
+    dc_pin: GPIO42
+    reset_pin: GPIO48
+    data_rate: 40MHz
+    color_order: bgr
+    invert_colors: true
+    dimensions:
+      width: 128
+      height: 128
+      offset_width: 2
+      offset_height: 1
+      pad_width: 2
+      pad_height: 3
+    rotation: 180°
+    update_interval: 100ms
+    lambda: |-
+      const Color bg(7, 15, 27);
+      const Color panel(18, 32, 49);
+      const Color border(39, 55, 73);
+      const Color white(239, 246, 255);
+      const Color muted(151, 170, 188);
+      const Color cyan(71, 209, 232);
+      const Color green(62, 223, 157);
+      const Color amber(255, 179, 81);
+
+      const uint32_t now = millis();
+      const int page = id(current_page);
+      const bool eth_ok = id(eth).is_connected();
+      const bool wifi_ok = id(xtend_wifi).is_connected();
+      const char *pages[] = {"01 / 04", "02 / 04", "03 / 04", "04 / 04"};
+
+      Color accent = cyan;
+      if (page == 0) accent = eth_ok ? green : amber;
+      if (page == 1) accent = wifi_ok ? green :
+                                (id(wifi_phase) == 2 ? amber : cyan);
+
+      if (page == 3) accent = id(xtend_tariff_synced).state && !id(xtend_tariff_fallback_due).state ? green : amber;
+
+      it.fill(bg);
+      it.filled_rectangle(0, 0, 128, 3, cyan);
+      it.print(10, 9, id(font_title), white, "XTEND");
+      it.print(119, 12, id(font_small), muted,
+               TextAlign::TOP_RIGHT, pages[page]);
+      it.horizontal_line(9, 30, 110, border);
+      it.filled_rectangle(9, 37, 110, 72, panel);
+      it.filled_rectangle(9, 37, 3, 72, accent);
+      it.filled_circle(106, 51, 4, accent);
+
+      if (page == 0) {
+        it.print(20, 44, id(font_small), muted, "ETHERNET");
+        it.print(20, 63, id(font_title), accent,
+                 eth_ok ? "ONLINE" : "OFFLINE");
+        if (eth_ok && id(eth_ip).has_state()) {
+          it.print(20, 91, id(font_small), muted, "IP");
+          it.print(36, 91, id(font_small), white,
+                   id(eth_ip).state.c_str());
+        } else {
+          it.print(20, 91, id(font_small), muted, "Geen IP-adres");
+        }
+      } else if (page == 1) {
+        it.print(20, 44, id(font_small), muted, "XTEND WIFI");
+
+        if (wifi_ok) {
+          it.print(20, 63, id(font_title), green, "ONLINE");
+          if (id(wifi_ip).has_state()) {
+            it.print(20, 91, id(font_small), muted, "IP");
+            it.print(36, 91, id(font_small), white,
+                     id(wifi_ip).state.c_str());
+          } else {
+            it.print(20, 91, id(font_small), muted, "IP ophalen...");
+          }
+        } else if (id(wifi_phase) == 2) {
+          const int32_t ms = static_cast<int32_t>(id(wifi_next_retry_ms) - now);
+          const uint32_t remaining = ms > 0 ?
+                      (static_cast<uint32_t>(ms) + 999U) / 1000U : 0U;
+          char timer[10];
+          snprintf(timer, sizeof(timer), "%02u:%02u",
+                   static_cast<unsigned>(remaining / 60U),
+                   static_cast<unsigned>(remaining % 60U));
+          it.print(20, 61, id(font_title), amber, timer);
+          it.print(20, 88, id(font_small), muted, "VOLGENDE POGING");
+          it.filled_rectangle(20, 102, 88, 4, border);
+          const uint32_t total = id(wifi_wait_length_ms);
+          const uint32_t elapsed = total > 0 &&
+                static_cast<int32_t>(id(wifi_next_retry_ms) - now) > 0
+                 ? total - static_cast<uint32_t>(id(wifi_next_retry_ms) - now)
+                 : total;
+          const int progress = total > 0 ?
+                 static_cast<int>((elapsed * 88U) / total) : 88;
+          it.filled_rectangle(20, 102, progress, 4, amber);
+        } else {
+          // Eight-dot spinner while the radio is searching for the Xtend AP.
+          const int dx[8] = {0, 6, 9, 6, 0, -6, -9, -6};
+          const int dy[8] = {-9, -6, 0, 6, 9, 6, 0, -6};
+          const int active = (now / 140U) % 8U;
+          for (int i = 0; i < 8; i++) {
+            it.filled_circle(103 + dx[i], 53 + dy[i],
+                             i == active ? 3 : 2,
+                             i == active ? cyan : border);
+          }
+          char line[20];
+          if (id(wifi_backoff_minutes) == 0) {
+            snprintf(line, sizeof(line), "POGING %d/5",
+                     id(wifi_fast_attempts));
+          } else {
+            snprintf(line, sizeof(line), "OPNIEUW");
+          }
+          it.print(20, 65, id(font_title), cyan, line);
+          it.print(20, 91, id(font_small), muted, "Zoekt Xtend AP...");
+          it.filled_rectangle(20, 102, 88, 4, border);
+          if (id(wifi_phase) == 1) {
+            const uint32_t elapsed = now - id(wifi_attempt_started_ms);
+            const int progress = elapsed >= 12000U ? 88 :
+                                 static_cast<int>((elapsed * 88U) / 12000U);
+            it.filled_rectangle(20, 102, progress, 4, cyan);
+          }
+        }
+      } else if (page == 2) {
+        it.print(20, 44, id(font_small), muted, "WARMTEPOMP");
+        if (id(xtend_last_data_ms) == 0 || id(xtend_data_stale)) {
+          it.print(20, 63, id(font_title), amber, "GEEN DATA");
+          it.print(20, 91, id(font_small), muted, "Wacht op Xtend AP");
+        } else {
+          if (id(xtend_thermal_power).has_state() &&
+              !std::isnan(id(xtend_thermal_power).state)) {
+            char power_label[20];
+            snprintf(power_label, sizeof(power_label), "%.2f kW",
+                     id(xtend_thermal_power).state);
+            it.print(20, 63, id(font_title), green, power_label);
+          } else {
+            it.print(20, 63, id(font_title), green, "DATA OK");
+          }
+          if (id(xtend_hp_supply_temp).has_state() &&
+              id(xtend_hp_return_temp).has_state() &&
+              !std::isnan(id(xtend_hp_supply_temp).state) &&
+              !std::isnan(id(xtend_hp_return_temp).state)) {
+            char temp_label[24];
+            snprintf(temp_label, sizeof(temp_label), "A %.1f  R %.1f",
+                     id(xtend_hp_supply_temp).state,
+                     id(xtend_hp_return_temp).state);
+            it.print(20, 91, id(font_small), white, temp_label);
+          } else {
+            it.print(20, 91, id(font_small), muted, "Wachten op metingen");
+          }
+        }
+      } else {
+        it.print(20, 44, id(font_small), muted, "ANWB TARIEVEN");
+        if (id(xtend_tariff_input_ok).state) {
+          char line[24];
+          snprintf(line, sizeof(line), "Stroom: %d ct", id(xtend_tariff_input_e));
+          it.print(20, 58, id(font_small), white, line);
+          snprintf(line, sizeof(line), "Gas: %d ct", id(xtend_tariff_input_g));
+          it.print(20, 70, id(font_small), white, line);
+          snprintf(line, sizeof(line), "COP grens: %.2f", 8.8f * id(xtend_tariff_input_e) / id(xtend_tariff_input_g));
+          it.print(20, 82, id(font_small), white, line);
+        } else {
+          it.print(20, 62, id(font_status), amber, "GEEN HA DATA");
+        }
+        const char *label = !wifi_ok ? "WIFI OFFLINE" :
+            id(xtend_tariff_stage) != 0 ? "BEZIG" :
+            !id(xtend_tariff_error).empty() ? "SYNC FOUT" :
+            id(xtend_tariff_fallback_due).state ?
+                (id(xtend_tariff_actual_ok).state && id(xtend_tariff_actual_mode) == 1 ? "FALLBACK P100=1" : "FALLBACK WACHT") :
+            !id(xtend_tariff_input_ok).state ? "GEEN TARIEF" :
+            id(xtend_tariff_synced).state ? (id(xtend_tariff_auto).state ? "SYNC OK" : "GELIJK / UIT") :
+            id(xtend_tariff_auto).state ? "WACHT OP SYNC" : "AUTO UIT";
+        it.print(20, 96, id(font_small), accent, label);
+      }
+
+      // The button takes over the bottom bar while it is being held.
+      if (id(screen_button).state && !id(hold_fired)) {
+        const uint32_t held = now - id(press_started_ms);
+        const int width = held >= 1500U ? 110 :
+                          static_cast<int>((held * 110U) / 1500U);
+        it.filled_rectangle(0, 112, 128, 16, bg);
+        it.print(9, 112, id(font_small), white, "HOLD = RETRY");
+        it.filled_rectangle(9, 125, 110, 3, border);
+        it.filled_rectangle(9, 125, width, 3, cyan);
+      } else if ((id(screen_button).state && id(hold_fired)) ||
+                 static_cast<int32_t>(id(feedback_until_ms) - now) > 0) {
+        it.filled_rectangle(0, 112, 128, 16, bg);
+        it.print(9, 114, id(font_small), green,
+                 id(feedback_was_connected) ? "AL VERBONDEN" : "RETRY GESTART");
+        it.filled_rectangle(9, 125, 110, 3, green);
+      } else {
+        it.horizontal_line(9, 115, 110, border);
+        for (int i = 0; i < 4; i++) {
+          const int x = 37 + i * 15;
+          it.filled_rectangle(x, 121, i == page ? 12 : 7, 3,
+                              i == page ? cyan : border);
+        }
+      }
